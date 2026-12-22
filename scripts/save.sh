@@ -13,6 +13,21 @@ delimiter=$'\t'
 # if "quiet" script produces no output
 SCRIPT_OUTPUT="$1"
 
+# Every failed tmux call is logged here, and save_all discards a save that had any.
+# Otherwise a refused connection (e.g. the server is out of file descriptors) reads as
+# an empty answer: no panes, or "automatic-rename unset" for a named window. Most calls
+# run in pipeline subshells, so a variable set on failure wouldn't reach save_all.
+tmux_errors="$(mktemp "${TMPDIR:-/tmp}/tmux-resurrect-save-errors.XXXXXX")" || exit 1
+trap 'rm -f "$tmux_errors"' EXIT
+save_discarded=""
+
+tmux() {
+	command tmux "$@" && return
+	local status=$?
+	echo "tmux $1 (exit $status)" >> "$tmux_errors"
+	return $status
+}
+
 grouped_sessions_format() {
 	local format
 	format+="#{session_grouped}"
@@ -243,6 +258,13 @@ save_all() {
 	dump_panes   >> "$resurrect_file_path"
 	dump_windows >> "$resurrect_file_path"
 	dump_state   >> "$resurrect_file_path"
+	if [ -s "$tmux_errors" ]; then
+		# keep `last` pointing at the previous, complete save
+		rm "$resurrect_file_path"
+		echo "tmux-resurrect: not saved; failed: $(sort -u "$tmux_errors" | paste -sd, -)" >&2
+		save_discarded=1
+		return
+	fi
 	execute_hook "post-save-layout" "$resurrect_file_path"
 	if files_differ "$resurrect_file_path" "$last_resurrect_file"; then
 		ln -fs "$(basename "$resurrect_file_path")" "$last_resurrect_file"
@@ -269,6 +291,13 @@ main() {
 			start_spinner "Saving..." "Tmux environment saved!"
 		fi
 		save_all
+		if [ -n "$save_discarded" ]; then
+			if show_output; then
+				kill -KILL $SPINNER_PID # skips the spinner's "saved" end message
+				display_message "Tmux environment not saved: tmux commands failed"
+			fi
+			exit 1
+		fi
 		if show_output; then
 			stop_spinner
 			display_message "Tmux environment saved!"
