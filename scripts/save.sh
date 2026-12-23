@@ -13,18 +13,19 @@ delimiter=$'\t'
 # if "quiet" script produces no output
 SCRIPT_OUTPUT="$1"
 
-# Every failed tmux call is logged here, and save_all discards a save that had any.
-# Otherwise a refused connection (e.g. the server is out of file descriptors) reads as
-# an empty answer: no panes, or "automatic-rename unset" for a named window. Most calls
-# run in pipeline subshells, so a variable set on failure wouldn't reach save_all.
-tmux_errors="$(mktemp "${TMPDIR:-/tmp}/tmux-resurrect-save-errors.XXXXXX")" || exit 1
-trap 'rm -f "$tmux_errors"' EXIT
+# Every failed tmux (or `ps`) call is logged here, and save_all discards a save that had
+# any. Otherwise a refused connection (e.g. the server is out of file descriptors) reads
+# as an empty answer: no panes, "automatic-rename unset" for a named window, or no
+# command to restore in any pane. Most calls run in subshells, so a variable set on
+# failure wouldn't reach save_all.
+failed_commands="$(mktemp "${TMPDIR:-/tmp}/tmux-resurrect-save-errors.XXXXXX")" || exit 1
+trap 'rm -f "$failed_commands"' EXIT
 save_discarded=""
 
 tmux() {
 	command tmux "$@" && return
 	local status=$?
-	echo "tmux $1 (exit $status)" >> "$tmux_errors"
+	echo "tmux $1 (exit $status)" >> "$failed_commands"
 	return $status
 }
 
@@ -120,11 +121,40 @@ _save_command_strategy_file() {
 	fi
 }
 
-pane_full_command() {
-	local pane_pid="$1"
+# Reads pane pids from stdin and prints ":<full command>" for each, in the same order.
+# For the `ps` strategy, the process list is read once per save, not once per pane, and
+# a pane's command is its first child's (`ps.sh` matches pids by prefix, and prints
+# every child). Adapted from tmux-plugins/tmux-resurrect#595.
+pane_full_commands() {
 	local strategy_file="$(_save_command_strategy_file)"
-	# execute strategy script to get pane full command
-	$strategy_file "$pane_pid"
+	if [ "$strategy_file" == "$CURRENT_DIR/../save_command_strategies/ps.sh" ]; then
+		local processes
+		processes="$(ps -ao "ppid,args")" || {
+			echo "ps (exit $?)" >> "$failed_commands"
+			return
+		}
+		awk '
+			FILENAME == ARGV[1] {
+				sub(/^ */, "")
+				i = index($0, " ")
+				if (i > 0) {
+					ppid = substr($0, 1, i - 1)
+					if (!(ppid in command)) {
+						command[ppid] = substr($0, i + 1)
+					}
+				}
+				next
+			}
+			{ print ":" command[$0] }
+		' <(printf '%s\n' "$processes") -
+	else
+		local pane_pid full_command
+		while read pane_pid; do
+			full_command="$($strategy_file "$pane_pid")"
+			# keep only the first line, more would break the save file
+			echo ":${full_command%%$'\n'*}"
+		done
+	fi
 }
 
 number_nonempty_lines_on_screen() {
@@ -202,17 +232,19 @@ fetch_and_dump_grouped_sessions(){
 
 # translates pane pid to process command running inside a pane
 dump_panes() {
-	local full_command
-	dump_panes_raw |
-		while IFS=$d read line_type session_name window_number window_active window_flags pane_index pane_title dir pane_active pane_command pane_pid history_size; do
-			# not saving panes from grouped sessions
-			if is_session_grouped "$session_name"; then
-				continue
-			fi
-			full_command="$(pane_full_command $pane_pid)"
-			dir=$(echo $dir | sed 's/ /\\ /') # escape all spaces in directory path
-			echo "${line_type}${d}${session_name}${d}${window_number}${d}${window_active}${d}${window_flags}${d}${pane_index}${d}${pane_title}${d}${dir}${d}${pane_active}${d}${pane_command}${d}:${full_command}"
-		done
+	local panes full_command
+	panes="$(dump_panes_raw)"
+	[ -z "$panes" ] && return
+	# full commands come in on fd 3, one line per pane (field 11 is the pane pid)
+	while IFS=$d read line_type session_name window_number window_active window_flags pane_index pane_title dir pane_active pane_command pane_pid history_size &&
+		IFS= read -r full_command <&3; do
+		# not saving panes from grouped sessions
+		if is_session_grouped "$session_name"; then
+			continue
+		fi
+		dir=$(echo $dir | sed 's/ /\\ /') # escape all spaces in directory path
+		echo "${line_type}${d}${session_name}${d}${window_number}${d}${window_active}${d}${window_flags}${d}${pane_index}${d}${pane_title}${d}${dir}${d}${pane_active}${d}${pane_command}${d}${full_command}"
+	done <<< "$panes" 3< <(cut -f11 -d"$d" <<< "$panes" | pane_full_commands)
 }
 
 dump_windows() {
@@ -258,10 +290,10 @@ save_all() {
 	dump_panes   >> "$resurrect_file_path"
 	dump_windows >> "$resurrect_file_path"
 	dump_state   >> "$resurrect_file_path"
-	if [ -s "$tmux_errors" ]; then
+	if [ -s "$failed_commands" ]; then
 		# keep `last` pointing at the previous, complete save
 		rm "$resurrect_file_path"
-		echo "tmux-resurrect: not saved; failed: $(sort -u "$tmux_errors" | paste -sd, -)" >&2
+		echo "tmux-resurrect: not saved; failed: $(sort -u "$failed_commands" | paste -sd, -)" >&2
 		save_discarded=1
 		return
 	fi
